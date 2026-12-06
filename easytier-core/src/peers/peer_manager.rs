@@ -1690,11 +1690,8 @@ impl PeerManagerCore {
     }
 
     #[cfg(feature = "proxy-packet")]
-    pub(crate) async fn remove_managed_nic_packet_process_pipeline(
-        &self,
-        registration: &PipelineRegistrationGuard,
-    ) {
-        registration.close();
+    pub(crate) fn local_packet_sender(&self) -> super::PacketRecvChan {
+        self.peers.local_packet_sender()
     }
 
     pub async fn add_route<T>(&self, route: Arc<T>)
@@ -2548,26 +2545,26 @@ impl PeerOutboundPacketRouter {
         );
     }
 
-    async fn run_nic_packet_process_pipeline(&self, data: &mut ZCPacket) -> bool {
+    async fn run_nic_packet_process_pipeline(&self, mut data: ZCPacket) -> Option<ZCPacket> {
         // Enforce ACL for outbound (NIC-originated) packets. If ACL denies, stop processing.
         if !self.acl_filter.process_packet_with_acl(
-            data,
+            &data,
             false,
             None,
             |_| false,
             self.route.as_ref(),
         ) {
-            return false;
+            return None;
         }
 
         let pipelines = self.nic_packet_process_pipeline.load_full();
         for pipeline in pipelines.iter().rev() {
             if let Some(filter) = pipeline.filter_if_active() {
-                let _ = filter.try_process_packet_from_nic(data).await;
+                data = filter.try_process_packet_from_nic(data).await?;
             }
         }
 
-        true
+        Some(data)
     }
 
     fn check_p2p_only_before_send(
@@ -2698,15 +2695,11 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv4()
-            .map(|x| x.network_length())
-            .unwrap_or(24);
-        let ipv4_inet = cidr::Ipv4Inet::new(*ipv4_addr, network_length).unwrap();
         ipv4_addr.is_broadcast()
             || ipv4_addr.is_multicast()
-            || *ipv4_addr == ipv4_inet.last_address()
+            || self.context.ipv4().is_some_and(|local| {
+                local.network_length() < 31 && *ipv4_addr == local.last_address()
+            })
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
@@ -2814,9 +2807,9 @@ impl PeerOutboundPacketRouter {
 
         msg.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Data as u8);
         let filters_registered = !self.nic_packet_process_pipeline.load().is_empty();
-        if !self.run_nic_packet_process_pipeline(&mut msg).await {
+        let Some(mut msg) = self.run_nic_packet_process_pipeline(msg).await else {
             return Ok(());
-        }
+        };
 
         if filters_registered
             && let Ok(meta) = crate::instance::packet_io::parse_ip_packet(msg.payload())
@@ -3766,8 +3759,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl super::super::NicPacketFilter for DropCountingNicFilter {
-        async fn try_process_packet_from_nic(&self, _data: &mut ZCPacket) -> bool {
-            true
+        async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket> {
+            Some(data)
         }
     }
 
@@ -4089,11 +4082,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl super::super::NicPacketFilter for DestinationRewriteNicFilter {
-        async fn try_process_packet_from_nic(&self, packet: &mut ZCPacket) -> bool {
+        async fn try_process_packet_from_nic(&self, mut packet: ZCPacket) -> Option<ZCPacket> {
             // Leave to_peer_id unset: the router must use the rewritten IP header.
             assert_eq!(packet.peer_manager_header().unwrap().to_peer_id.get(), 0);
             set_packet_destination(packet.mut_payload(), self.0);
-            true
+            Some(packet)
         }
     }
 
@@ -4496,6 +4489,31 @@ mod tests {
                 .context
                 .is_pubkey_trusted(&propagated_key, "portable-net")
         );
+    }
+
+    #[tokio::test]
+    async fn ipv4_broadcast_uses_local_subnet() {
+        for (prefix, dst, expected) in [
+            (Some(24), "10.126.126.255", true),
+            (Some(24), "203.0.113.255", false),
+            (Some(16), "203.0.255.255", false),
+            (Some(31), "10.126.126.11", false),
+            (Some(32), "10.126.126.10", false),
+            (None, "10.126.126.255", false),
+            (None, "255.255.255.255", true),
+            (None, "224.0.0.1", true),
+        ] {
+            let mut runtime = portable_runtime_config("portable-net");
+            runtime.core.routes.ipv4 =
+                prefix.map(|len| IpPrefix::new("10.126.126.10".parse().unwrap(), len).unwrap());
+            let core = build_portable_for_test(runtime).unwrap();
+            assert_eq!(
+                core.outbound_packet_router
+                    .is_all_peers_broadcast_ipv4(&dst.parse().unwrap()),
+                expected,
+                "prefix {prefix:?}, destination {dst}",
+            );
+        }
     }
 
     #[tokio::test]

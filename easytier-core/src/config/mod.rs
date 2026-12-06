@@ -44,7 +44,7 @@ pub(crate) const DEFAULT_UDP_V6_STUN_SERVERS: &[&str] = &[
     "stun.l.google.com:19302",
     "stun.cloudflare.com",    
     ];
-
+pub(crate) const DEFAULT_TCP_V6_STUN_SERVERS: &[&str] = &["stun.fuxudong.com"];
 pub(crate) fn default_stun_servers(servers: &[&str]) -> Vec<String> {
     servers.iter().map(ToString::to_string).collect()
 }
